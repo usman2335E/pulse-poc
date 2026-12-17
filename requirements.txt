@@ -1,0 +1,4 @@
+# Pinned so the fixed seed (42) gives identical data on every machine.
+Faker==40.69.0
+duckdb==2.0.1
+python-docx==1.2.0

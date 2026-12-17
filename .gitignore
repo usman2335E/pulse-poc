@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+# Generated outputs (rebuild with: python -m pulse_lab.build_all)
+data/
+drive/out/
+website/out/
+# Never commit credentials
+*.pem
+*.json.key
+*service-account*.json
+.env
