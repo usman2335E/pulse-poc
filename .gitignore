@@ -10,3 +10,6 @@ website/out/
 *.json.key
 *service-account*.json
 .env
+
+# AWS resource IDs written by scripts/setup_aws.py (no credentials, but account-specific)
+.pulse-lab-state.json

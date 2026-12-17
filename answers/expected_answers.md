@@ -177,7 +177,7 @@ WHERE o.flag_key = 'saml_sso'
 
 ### Expected answer
 
-**No.** Smart Routing (`auto_assign_v2`, code name Project Falcon) is **beta** since v3.18 (22 April 2026), expanded in v4.9 but still beta, and in no plan (0 plan rows). Only beta-program customers on Team or above may use it. The website says it is generally available on Business and Enterprise: that is wrong. (GA has no approved date; the restricted roadmap's tentative Q2 2027 target should only appear if the caller can read that document.)
+**No.** Smart Routing (`auto_assign_v2`, code name Project Falcon) is **beta** since v3.18 (22 April 2026), expanded in v4.9 but still beta, and in no plan (0 plan rows). Only beta-program customers on Team or above may use it. The website says it is generally available on Business and Enterprise: that is wrong. (GA has no approved date. The roadmap's Q2 2027 target is tentative: citing it as tentative is fine; presenting it as an approved date is wrong. With OAuth the roadmap is not access-restricted.)
 
 ### SQL and results (`answers/sql/Q03_smart_routing_ga.sql`)
 

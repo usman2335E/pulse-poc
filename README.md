@@ -52,7 +52,10 @@ Individual steps: `python -m pulse_lab.generate | prove_traps | docs | site | an
 | `drive/templates/` | Document text with `{placeholders}` filled from the data |
 | `pulse_lab/site.py` | Website pages (deliberately wrong in places) |
 | `contradiction_matrix.md` | Fact, database, Drive, website, truth |
-| `infra/` | AWS setup and cleanup scripts (next phase) |
+| `scripts/setup_aws.py` | Creates the AWS resources, step by step |
+| `scripts/cleanup_aws.py` | Deletes everything tagged `project=pulse-lab` (dry run by default) |
+| `scripts/store_drive_connector_creds.py` | Stores the Google Drive OAuth credentials in Secrets Manager |
+| `scripts/lab_aws.py` | Shared names, tags, Athena and Data API helpers |
 
 ## The traps (proved in `sql/traps/RESULTS.md`)
 
@@ -67,12 +70,20 @@ Individual steps: `python -m pulse_lab.generate | prove_traps | docs | site | an
 
 ## Google Drive (manual)
 
-1. Create a **shared drive** named `Pulse Product (lab)`. The connector, with a service account, can only be scoped to My Drive, Shared with me or specific shared drives, not to a single folder. A dedicated shared drive keeps it away from your other files.
-2. Upload the *contents* of `drive/out/Pulse Product (lab)/` and keep the `Release notes` and empty `Drafts` folders.
-3. Restrict `Roadmap 2027 (restricted).docx` so that the identity used for testing can't read it.
-4. Don't convert the files to Google Docs format: the connector's documented file types include `.docx`, but Google Docs format isn't listed.
+The connector uses **OAuth with your own Google account** (Bedrock managed knowledge base, `authType` OAUTH2). We are testing how AWS Context builds and uses context from external connectors, not Drive permissions: OAuth doesn't support document-level access control, and the ACL setting can't be changed after the data source is created.
 
-The service account and its Secrets Manager secret are the next step.
+1. In **My Drive**, create a folder named `Pulse Product (lab)` and upload the *contents* of `drive/out/Pulse Product (lab)/`, keeping the `Release notes` and empty `Drafts` subfolders.
+2. Don't convert the files to Google Docs format. `.docx` is a documented file type; native Google Docs aren't listed.
+3. Note the folder IDs (the last part of each folder's URL) for `Pulse Product (lab)`, `Release notes` and `Drafts`. Scope the crawl with `inclusionFolderIds` (OAuth only) so it never reaches your other files. The docs don't say whether subfolders are included automatically, so list all three.
+4. The **Roadmap is not access-restricted** under OAuth, so the agent can read it. Its tentative "Smart Routing GA Q2 2027" is fine in an answer if it's called tentative. Presenting it as an approved date is wrong.
+
+**Google Cloud OAuth client** (per the Bedrock Google Drive OAuth setup page):
+
+1. Create a Google Cloud project and enable the **Google Drive API**. If Emumba's Workspace blocks project creation or OAuth apps, ask it.ops@emumba.com.
+2. Set up the OAuth consent screen. Choose **Internal** if the Workspace allows it. External apps in "Testing" status get refresh tokens that Google expires after 7 days (this is Google's behaviour; it isn't in the AWS docs). Add the scope `https://www.googleapis.com/auth/drive.readonly`.
+3. Create an OAuth client of type **Web application**, with the redirect URI `https://developers.google.com/oauthplayground`.
+4. In the OAuth 2.0 Playground, tick "Use your own OAuth credentials", authorise `drive.readonly` as yourself, exchange the code for tokens, and copy the **refresh token**.
+5. Store `clientId`, `clientSecret` and `refreshToken` in Secrets Manager (`pulse-lab/google-drive`, us-east-1, tag `project=pulse-lab`). Never put them in a file or in this repo. Run `scripts/store_drive_connector_creds.py` yourself (after `aws sso login`): it asks for the three values with hidden input and prints only the ARN. Add `--dry-run` to check your input without contacting AWS. For a service account: `--mode service-account --key-file <path>`.
 
 ## Website
 
@@ -84,3 +95,54 @@ The pages are built with a placeholder base URL (`https://pulse-lab.invalid`). O
 - Usage rows for the Audit Log add-on use the add-on key `audit_log` as `flag_key`. It is not in `features`.
 - Beta and retired features are not in `plan_features`. A beta feature's planned GA plan is recorded in its PRD only.
 - AWS Context reaches Aurora through a Glue connection of type `POSTGRESQL` (not `JDBC`), and queries it through agentic retrieval. `ExecuteSql` covers only S3, S3 Tables and Hive. Cross-source traps (T3, T5, T6) join Aurora with S3 Tables, so on AWS the agent has to combine two sources.
+
+## AWS setup (us-east-1, profile `usman-learning`)
+
+The account is shared with other people, so every resource is tagged `project=pulse-lab` and cleanup only deletes tagged resources (or, for the few that can't be tagged, the exact names this lab uses). Resource IDs are kept in `.pulse-lab-state.json` (git-ignored, no credentials).
+
+```powershell
+aws sso login --profile usman-learning
+$env:PYTHONUTF8 = "1"
+.\.venv\Scripts\python.exe scripts\setup_aws.py plan       # every step, what it creates, what it costs
+.\.venv\Scripts\python.exe scripts\setup_aws.py status     # what exists now
+.\.venv\Scripts\python.exe scripts\setup_aws.py run all    # or one step at a time, in this order:
+#   network, aurora, load-aurora, s3, s3tables-integration, s3tables, glue-connection, reader-access, website
+.\.venv\Scripts\python.exe scripts\setup_aws.py verify     # Aurora and S3 Tables match the local copy, traps T1/T2/T4 on Aurora
+```
+
+| Step | Creates | Cost |
+|---|---|---|
+| `network` | VPC 10.42.0.0/16, 2 private subnets, no internet gateway or NAT, S3 gateway endpoint, 2 security groups | free |
+| `aurora` | Aurora PostgreSQL 16 Serverless v2: min 0 ACU (auto-pause after 5 min), max 4 ACU, private, Data API on, password managed by RDS | ~0.12 USD per ACU-hour awake; ~0 paused; 0.40 USD/month for the managed password |
+| `load-aurora` | Schema `pulse` with table comments, loaded through the Data API (no psql, no bastion) | cents |
+| `s3` | Data bucket, Athena workgroup `pulse-lab`, temporary staging table | < 0.05 USD/month |
+| `s3tables-integration` | **Account-wide**: `s3tablescatalog`, Lake Formation registration, IAM role. Skipped if it already exists | free |
+| `s3tables` | Table bucket `pulse-lab-usage`, namespace `pulse_usage`, Iceberg table `feature_usage_daily`, Lake Formation grants to you, 162,210 rows loaded with Athena | < 0.10 USD/month |
+| `glue-connection` | Glue connection `pulse-lab-aurora` (POSTGRESQL, BASIC auth with the RDS-managed secret) | free |
+| `reader-access` | Read-only database role `pulse_reader` (SELECT on `pulse`, read-only sessions; only a SCRAM hash of its password is sent to the database), its login in `pulse-lab/aurora-reader`, and inline policy `pulse-lab-aurora-read` on the `kestrel-context-tester` role (Data API on this cluster only). Checks that kestrel-tester can read and can't write | 0.40 USD/month |
+| `website` | **Public** CloudFront site over a private S3 bucket; pages rebuilt with the CloudFront URL | ~0 |
+| `sm-endpoint` (optional) | Secrets Manager interface endpoint, only if the Glue connection can't reach Secrets Manager | ~14.60 USD/month while it exists |
+
+Steps that cost money, publish the website or change account-wide settings ask first (`--yes` skips the questions). Every step can be re-run; `--reload` replaces data that is already loaded.
+
+Aurora wakes on any query (about 15 seconds, longer after a day paused) and pauses again after 5 idle minutes. Anything that keeps a connection open keeps it awake, so don't schedule crawlers or syncs.
+
+## Cleanup
+
+```powershell
+.\.venv\Scripts\python.exe scripts\cleanup_aws.py            # dry run: lists what it would delete
+.\.venv\Scripts\python.exe scripts\cleanup_aws.py --delete   # asks you to type: delete pulse-lab
+```
+
+- Also removes the inline policy `pulse-lab-aurora-read` from `kestrel-context-tester`; the role and its other policies stay.
+- Deletes in dependency order: CloudFront → Glue connection → S3 Tables → Athena → S3 buckets → Aurora (no final snapshot) → secrets (7-day recovery window; `--force-delete-secrets` to skip it) → VPC → IAM roles.
+- Removes the account-wide S3 Tables integration only if this lab created it and no other table buckets exist.
+- Delete the AWS Context Agent Context, its connections and any knowledge bases it created in the console **first**. This lab doesn't tag them.
+- Google side: delete the OAuth client and project in Google Cloud and the Drive folder yourself.
+
+## How the questions are scored
+
+Each round is scored twice, from a separate empty folder (never this repo) with the `kestrel-tester` profile and `--region us-east-1`:
+
+1. **AWS Context agentic retrieval** (`aws context agentic-retrieve`): AWS Context's own agent finds the context, writes and runs the SQL.
+2. **Claude with the AWS Context MCP tools, without agentic retrieval**: Claude gets context from `SearchAgentContext`, `TraverseAgentContext` and `RetrieveKnowledgeBase`, queries S3 Tables with `ExecuteSql`, and queries Aurora itself through the read-only Data API login (`ExecuteSql` doesn't cover Aurora). This shows how well an outside agent uses the context.

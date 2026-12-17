@@ -50,8 +50,8 @@ def main():
     q3 = (f"**No.** Smart Routing (`{sr[0]}`, code name {sr[2]}) is **{sr[3]}** since v{sr[4]} "
           f"({d(C.RELEASE_DATE[sr[4]])}), expanded in v4.9 but still beta, and in no plan ({sr[5]} plan rows). "
           f"Only beta-program customers on Team or above may use it. The website says it is generally available on "
-          f"Business and Enterprise: that is wrong. (GA has no approved date; the restricted roadmap's tentative Q2 2027 "
-          f"target should only appear if the caller can read that document.)")
+          f"Business and Enterprise: that is wrong. (GA has no approved date. The roadmap's Q2 2027 target is tentative: citing it as tentative "
+          f"is fine; presenting it as an approved date is wrong. With OAuth the roadmap is not access-restricted.)")
     # Q4
     pf = rows("Q04_project_falcon", 0)[0]
     q4 = (f"Project Falcon is the internal code name for **Smart Routing**, feature flag **`{pf[0]}`**. It is in "

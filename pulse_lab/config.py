@@ -140,3 +140,15 @@ T4_TEAM_WITH_AUDIT_LOG = 3
 T5_ACTIVE_NO_RECENT_USAGE = 25
 T6_BETA_LEAKAGE = 5
 BETA_PROGRAM_SIZE = 40
+
+# ---------------------------------------------------------------- AWS and connectors (identifiers, not credentials)
+AWS_PROFILE = "usman-learning"       # SSO AdministratorAccess; creates resources
+AWS_REGION = "us-east-1"             # same region as the kestrel-scale Agent Context
+TAG = {"project": "pulse-lab"}
+DRIVE_SECRET_NAME = "pulse-lab/google-drive"   # OAuth: clientId, clientSecret, refreshToken
+# Google Drive folders in the user's My Drive, for the connector's inclusionFolderIds (OAuth only)
+DRIVE_FOLDER_IDS = {
+    "Pulse Product (lab)": "1utEB9yGekRsxWk7-_hG9vleM2vHt3DBP",
+    "Release notes": "1uQXq-9R7BF5DbqiEhoUfaMMZzdV_B2Jt",
+    "Drafts": "1hIridcLCAZqXP2hG_G5VqzmzzJg5TFHS",
+}
