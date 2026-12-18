@@ -1,5 +1,5 @@
 -- T2 Code names: Smart Routing = "Project Falcon" = auto_assign_v2, and it is still beta.
--- Sources: Aurora only.
+-- Sources: Glue tables (database pulse) only.
 
 -- 2a. One feature, three names
 SELECT feature_id, flag_key, display_name, code_name, lifecycle_status, introduced_in_version, description

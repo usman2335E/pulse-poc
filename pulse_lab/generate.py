@@ -1,7 +1,7 @@
 """Generate the Pulse lab data (fixed seed, fictional names) and load a local DuckDB copy.
 
 Run:  python -m pulse_lab.generate
-Writes data/pulse/*.csv (Aurora tables), data/usage/feature_usage_daily.csv (S3 Tables) and data/lab.duckdb.
+Writes data/pulse/*.csv (Glue database pulse; was Aurora until 18 Dec 2026), data/usage/feature_usage_daily.csv (S3 Tables) and data/lab.duckdb.
 """
 import csv
 import random

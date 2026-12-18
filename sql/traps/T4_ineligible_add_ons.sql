@@ -1,5 +1,5 @@
 -- T4 Ineligible add-ons: 3 Team customers have Audit Log, which requires Business.
--- Sources: Aurora only.
+-- Sources: Glue tables (database pulse) only.
 
 -- 4a. Every add-on held below its minimum plan
 SELECT c.customer_id, c.company_name, p.plan_key AS customer_plan, a.addon_key,

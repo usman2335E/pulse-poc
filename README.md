@@ -113,13 +113,14 @@ $env:PYTHONUTF8 = "1"
 | Step | Creates | Cost |
 |---|---|---|
 | `network` | VPC 10.42.0.0/16, 2 private subnets, no internet gateway or NAT, S3 gateway endpoint, 2 security groups | free |
-| `aurora` | Aurora PostgreSQL 16 Serverless v2: min 0 ACU (auto-pause after 5 min), max 4 ACU, private, Data API on, password managed by RDS | ~0.12 USD per ACU-hour awake; ~0 paused; 0.40 USD/month for the managed password |
+| `aurora` | Aurora PostgreSQL 16 Serverless v2: min 0 ACU (auto-pause after 5 min), max 8 ACU (AWS Context schema collection needs the headroom), private, Data API on, password managed by RDS | ~0.12 USD per ACU-hour awake; ~0 paused; 0.40 USD/month for the managed password |
 | `load-aurora` | Schema `pulse` with table comments, loaded through the Data API (no psql, no bastion) | cents |
 | `s3` | Data bucket, Athena workgroup `pulse-lab`, temporary staging table | < 0.05 USD/month |
 | `s3tables-integration` | **Account-wide**: `s3tablescatalog`, Lake Formation registration, IAM role. Skipped if it already exists | free |
 | `s3tables` | Table bucket `pulse-lab-usage`, namespace `pulse_usage`, Iceberg table `feature_usage_daily`, Lake Formation grants to you, 162,210 rows loaded with Athena | < 0.10 USD/month |
 | `glue-connection` | Glue connection `pulse-lab-aurora` (POSTGRESQL, BASIC auth with the RDS-managed secret) | free |
 | `reader-access` | Read-only database role `pulse_reader` (SELECT on `pulse`, read-only sessions; only a SCRAM hash of its password is sent to the database), its login in `pulse-lab/aurora-reader`, and inline policy `pulse-lab-aurora-read` on the `kestrel-context-tester` role (Data API on this cluster only). Checks that kestrel-tester can read and can't write | 0.40 USD/month |
+| `glue-tables` | Glue database `pulse` (tagged): the 8 tables as Parquet under `glue/pulse/` in the data bucket, with the table descriptions. **Replaced Aurora as AWS Context's source on 18 Dec 2026** (see docs/module3.md). Check with `setup_aws.py verify-glue` | < 0.01 USD/month |
 | `website` | **Public** CloudFront site over a private S3 bucket; pages rebuilt with the CloudFront URL | ~0 |
 | `sm-endpoint` (optional) | Secrets Manager interface endpoint, only if the Glue connection can't reach Secrets Manager | ~14.60 USD/month while it exists |
 
@@ -139,6 +140,17 @@ Aurora wakes on any query (about 15 seconds, longer after a day paused) and paus
 - Removes the account-wide S3 Tables integration only if this lab created it and no other table buckets exist.
 - Delete the AWS Context Agent Context, its connections and any knowledge bases it created in the console **first**. This lab doesn't tag them.
 - Google side: delete the OAuth client and project in Google Cloud and the Drive folder yourself.
+
+## Module 3: Agent Context and the baseline round
+
+Step-by-step guide: [docs/module3.md](docs/module3.md).
+
+| Script | Does |
+|---|---|
+| `scripts/setup_context.py` | Prerequisites for AWS Context: interface VPC endpoints (~0.05 USD/hour, ~36.50 USD/month; kept for the whole testing period, then removed with `run endpoints --remove` after the findings are written up), Glue connection switched to the read-only login, ingestion roles, Bedrock managed knowledge base with Google Drive and website data sources, and `kestrel-tester` access. `plan`, `status`, `run <step>|all`, `run kb-sync`. |
+| `scripts/make_answer_kit.py` | Writes `../pulse-answering/` (outside this repo): questions, the agentic-retrieve runner, the Claude + MCP rules and deny list, and a score sheet. No answers. |
+
+`cleanup_aws.py` also deletes the Agent Context, its connections and curation policies (by tag `project=pulse-lab` or by the exact names in the guide), the knowledge base, and the `pulse-lab-context-access` policy on `kestrel-context-tester`.
 
 ## How the questions are scored
 

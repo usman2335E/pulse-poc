@@ -12,8 +12,8 @@ created it (per .pulse-lab-state.json) and no other S3 table buckets exist.
 Secrets go into the normal 7-day recovery window unless you add --force-delete-secrets.
 Aurora is deleted without a final snapshot.
 
-AWS Context resources from later modules (Agent Context, connections, knowledge bases it created) are not tagged by this
-lab: delete them in the AWS Context console first. Any that carry the tag are listed at the end.
+AWS Context resources (Agent Context, connections, curation policies) are deleted when they carry the tag, or when they
+have one of the exact names docs/module3.md uses. The Bedrock knowledge base must carry the tag.
 """
 import argparse
 import time
@@ -37,6 +37,85 @@ class Plan:
 
 
 # ------------------------------------------------------------------ discovery (read-only)
+CONTEXT_NAMES = {"pulse-product-truth", "pulse-lab-aurora-catalog", "pulse-lab-usage-tables", "pulse-lab-docs"}
+
+
+def context_owned(ctx, item):
+    name = item.get("name") or ""
+    if name in CONTEXT_NAMES or name.startswith("pulse-lab-"):   # console-created ones carry your own tags, not ours
+        return True
+    try:
+        return has_tag(ctx.list_tags_for_resource(resourceArn=item["arn"]).get("tags", {}))
+    except ClientError:
+        return False
+
+
+def find_context(lab, state, plan):
+    """AWS Context: Agent Contexts first (they use the connections), then connections and curation policies."""
+    ctx = lab.c("context")
+    try:
+        acs = [a for p in ctx.get_paginator("list_agent_contexts").paginate() for a in p["items"]]
+        conns = [c for p in ctx.get_paginator("list_connections").paginate() for c in p["items"]]
+    except ClientError as e:
+        say(f"  (could not list AWS Context resources: {code(e)})")
+        return
+    for a in acs:
+        if not context_owned(ctx, a):
+            continue
+
+        def delete(aid=a["id"]):
+            ctx.delete_agent_context(agentContextId=aid)
+            def gone():
+                try:
+                    ctx.get_agent_context(agentContextId=aid)
+                    return False
+                except ClientError as e:
+                    return code(e) == "ResourceNotFoundException"
+            wait_until(gone, f"Agent Context {aid} to be deleted", timeout=1800, every=20)
+        plan.add(f"AWS Context Agent Context {a['name']} ({a['id']})", delete)
+    try:
+        pols = [c for p in ctx.get_paginator("list_curation_policies").paginate() for c in p["items"]]
+    except ClientError:
+        pols = []
+    for cp in pols:
+        if cp.get("arn") and context_owned(ctx, cp):
+            plan.add(f"AWS Context curation policy {cp.get('name')} ({cp['id']})",
+                     lambda pid=cp["id"]: ctx.delete_curation_policy(curationPolicyId=pid))
+    for c in conns:
+        if not context_owned(ctx, c):
+            continue
+
+        def delete(cid=c["id"]):
+            ctx.delete_connection(connectionId=cid)
+            def gone():
+                try:
+                    ctx.get_connection(connectionId=cid)
+                    return False
+                except ClientError as e:
+                    return code(e) == "ResourceNotFoundException"
+            wait_until(gone, f"connection {cid} to be deleted", timeout=1800, every=20)
+        plan.add(f"AWS Context connection {c['name']} ({c['id']})", delete)
+
+
+def find_knowledge_base(lab, state, plan):
+    ba = lab.c("bedrock-agent")
+    for page in ba.get_paginator("list_knowledge_bases").paginate():
+        for kb in page["knowledgeBaseSummaries"]:
+            arn = ba.get_knowledge_base(knowledgeBaseId=kb["knowledgeBaseId"])["knowledgeBase"]["knowledgeBaseArn"]
+            if not has_tag(ba.list_tags_for_resource(resourceArn=arn).get("tags", {})):
+                continue
+
+            def delete(kid=kb["knowledgeBaseId"]):
+                for p in ba.get_paginator("list_data_sources").paginate(knowledgeBaseId=kid):
+                    for ds in p["dataSourceSummaries"]:
+                        ba.delete_data_source(knowledgeBaseId=kid, dataSourceId=ds["dataSourceId"])
+                wait_until(lambda: not [d for p in ba.get_paginator("list_data_sources").paginate(knowledgeBaseId=kid)
+                                        for d in p["dataSourceSummaries"]],
+                           "knowledge base data sources to be deleted", timeout=1800, every=20)
+                ba.delete_knowledge_base(knowledgeBaseId=kid)
+            plan.add(f"Bedrock knowledge base {kb['name']} ({kb['knowledgeBaseId']}) and its data sources", delete)
+
+
 def find_cloudfront(lab, state, plan):
     cf = lab.c("cloudfront")
     ids = set()
@@ -77,6 +156,16 @@ def find_glue(lab, state, plan):
             plan.add(f"Glue connection {n['glue_connection']}", lambda: glue.delete_connection(ConnectionName=n["glue_connection"]))
         else:
             say(f"  skip: Glue connection {n['glue_connection']} is not tagged {TAG_KEY}={TAG_VALUE}")
+    except ClientError as e:
+        if code(e) != "EntityNotFoundException":
+            raise
+    try:
+        glue.get_database(Name="pulse")
+        if has_tag(glue.get_tags(ResourceArn=f"arn:aws:glue:{lab.region}:{lab.account}:database/pulse")["Tags"]):
+            plan.add("Glue database pulse and its 8 tables (the Parquet files go with the data bucket)",
+                     lambda: glue.delete_database(Name="pulse"))
+        else:
+            say(f"  skip: Glue database pulse is not tagged {TAG_KEY}={TAG_VALUE}")
     except ClientError as e:
         if code(e) != "EntityNotFoundException":
             raise
@@ -299,16 +388,20 @@ def find_iam(lab, state, plan):
 
 
 def find_tester_policy(lab, state, plan):
-    """The inline policy added to the (untagged, pre-existing) kestrel tester role. Only that policy is removed."""
+    """Inline policies added to the (untagged, pre-existing) kestrel tester role. Only these policies are removed;
+    Lake Formation grants on the usage table go away with the table."""
     iam = lab.c("iam")
-    role, policy = state.get("tester_role", "kestrel-context-tester"), state.get("tester_policy", "pulse-lab-aurora-read")
+    role = state.get("tester_role", "kestrel-context-tester")
     try:
-        if policy in iam.list_role_policies(RoleName=role)["PolicyNames"]:
-            plan.add(f"Inline policy {policy} on IAM role {role} (the role and its other policies stay)",
-                     lambda: iam.delete_role_policy(RoleName=role, PolicyName=policy))
+        existing = iam.list_role_policies(RoleName=role)["PolicyNames"]
     except ClientError as e:
         if code(e) != "NoSuchEntity":
             raise
+        return
+    for policy in ("pulse-lab-aurora-read", "pulse-lab-context-access"):
+        if policy in existing:
+            plan.add(f"Inline policy {policy} on IAM role {role} (the role and its other policies stay)",
+                     lambda policy=policy: iam.delete_role_policy(RoleName=role, PolicyName=policy))
 
 
 def leftovers(lab):
@@ -330,6 +423,8 @@ def main():
     state = load_state()
     say(f"Account ...{lab.account[-4:]}, region {lab.region}. Looking for resources tagged {TAG_KEY}={TAG_VALUE}.\n")
     plan = Plan()
+    find_context(lab, state, plan)
+    find_knowledge_base(lab, state, plan)
     find_cloudfront(lab, state, plan)
     find_glue(lab, state, plan)
     find_s3tables(lab, state, plan)

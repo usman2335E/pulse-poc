@@ -1,7 +1,7 @@
 -- T1 SSO change: saml_sso moved from Business to Enterprise in v4.0.
 -- ~30 Business customers who signed up before v4.0 keep it until their first renewal after v4.0,
 -- plus 1 newer Business customer with a sales exception. Today = 2026-12-15.
--- Sources: Aurora only.
+-- Sources: Glue tables (database pulse) only.
 
 -- 1a. The packaging change as recorded in the database
 SELECT f.flag_key, f.display_name, p_now.plan_key AS min_plan_now, p_before.plan_key AS min_plan_before,

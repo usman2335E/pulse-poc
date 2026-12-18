@@ -12,6 +12,7 @@ ask for confirmation first (add --yes to skip the questions). Resource IDs are k
 No credentials are written anywhere: Aurora's password is managed by RDS in Secrets Manager.
 """
 import argparse
+from pathlib import Path
 import json
 import mimetypes
 import time
@@ -21,20 +22,23 @@ from lab_aws import (C, ROOT, TAG_KEY, TAG_VALUE, TAGS_DICT, TAGS_LIST, ClientEr
 
 VPC_CIDR = "10.42.0.0/16"
 SUBNETS = [("10.42.1.0/24", "us-east-1a"), ("10.42.2.0/24", "us-east-1b")]
-SERVERLESS = {"MinCapacity": 0.0, "MaxCapacity": 4.0, "SecondsUntilAutoPause": 300}
+SERVERLESS = {"MinCapacity": 0.0, "MaxCapacity": 8.0, "SecondsUntilAutoPause": 300}   # AWS Context schema collection needs max >= min + 4 ACU of spare room; 4 was skipped
 CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"   # AWS managed CloudFront cache policy
 PULSE_TABLES = ["plans", "features", "plan_features", "add_ons", "releases", "customers", "customer_add_ons",
                 "entitlement_overrides"]
 
 STEPS = [
     ("network", "VPC 10.42.0.0/16, 2 private subnets (no internet gateway, no NAT), S3 gateway endpoint, 2 security groups", "free"),
-    ("aurora", "Aurora PostgreSQL 16 Serverless v2 cluster + 1 writer: min 0 ACU (auto-pause after 5 min), max 4 ACU, private, Data API on, password managed by RDS", "~0.12 USD per ACU-hour while awake; ~0 while paused; storage ~0.10 USD/GB-month; RDS-managed password 0.40 USD/month"),
+    ("aurora", "Aurora PostgreSQL 16 Serverless v2 cluster + 1 writer: min 0 ACU (auto-pause after 5 min), max 8 ACU, private, Data API on, password managed by RDS", "~0.12 USD per ACU-hour while awake; ~0 while paused; storage ~0.10 USD/GB-month; RDS-managed password 0.40 USD/month"),
     ("load-aurora", "Create schema `pulse` (8 tables with comments) and load the generated rows through the Data API", "a few minutes of Aurora time (~0.05 USD)"),
     ("s3", "Data bucket (staging + Athena results), Athena workgroup `pulse-lab`, staging Glue database with the usage CSV", "< 0.05 USD/month"),
     ("s3tables-integration", "ACCOUNT-WIDE: enable S3 Tables integration with Glue/Lake Formation (IAM role, Lake Formation registration with federation, Glue catalog `s3tablescatalog`)", "free"),
     ("s3tables", "Table bucket `pulse-lab-usage`, namespace `pulse_usage`, Iceberg table `feature_usage_daily`, Lake Formation grants to you, load 162k rows with Athena, drop staging", "< 0.10 USD/month + ~0.01 USD Athena"),
     ("glue-connection", "IAM role `pulse-lab-glue-connection-role` (reads the Aurora password, creates network interfaces) + Glue connection `pulse-lab-aurora` (type POSTGRESQL, BASIC auth with the RDS-managed secret, in the private subnet)", "free"),
     ("reader-access", "Read-only database role `pulse_reader` (SELECT on schema pulse, read-only sessions), its login in Secrets Manager `pulse-lab/aurora-reader`, and inline policy `pulse-lab-aurora-read` on IAM role kestrel-context-tester (Data API on this cluster only)", "0.40 USD/month for the stored login"),
+    ("glue-tables", "Glue database `pulse` (tagged) with the 8 Pulse tables as Parquet in the data bucket (prefix glue/pulse/), "
+                    "with the same table descriptions as on Aurora. Replaces Aurora as the source AWS Context reads",
+     "< 0.01 USD/month storage; Athena 5 USD per TB scanned (this data is ~1 MB)"),
     ("website", "PUBLIC website: private S3 bucket + CloudFront (HTTPS, origin access control), 13 pages, robots.txt, sitemap", "~0 USD (free tier); a few cents at most"),
 ]
 OPTIONAL_STEPS = [
@@ -191,7 +195,7 @@ def step_aurora(lab, state, args):
         raise SystemExit("Run the network step first.")
     cl = get_cluster(lab)
     if not cl:
-        if not confirm("Create Aurora Serverless v2 (min 0 / max 4 ACU, auto-pause)? Costs ~0.12 USD per ACU-hour while awake.", args.yes):
+        if not confirm("Create Aurora Serverless v2 (min 0 / max 8 ACU, auto-pause)? Costs ~0.12 USD per ACU-hour while awake.", args.yes):
             raise SystemExit("Stopped.")
         try:
             rds.create_db_subnet_group(DBSubnetGroupName=lab.names["db_subnet_group"],
@@ -623,6 +627,70 @@ def step_reader_access(lab, state, args):
         say(f"  OK   writes are refused ({str(e).split(':')[-1].strip()[:90]})")
 
 
+GLUE_DB = "pulse"
+GLUE_PREFIX = "glue/pulse"
+HIVE_TYPES = {"BOOLEAN": "boolean", "DATE": "date", "INTEGER": "int", "BIGINT": "bigint", "VARCHAR": "string",
+              "DOUBLE": "double"}
+
+
+def hive_type(duck_type):
+    if duck_type.startswith("DECIMAL"):
+        return duck_type.lower()
+    return HIVE_TYPES[duck_type]
+
+
+def step_glue_tables(lab, state, args):
+    """The 8 pulse tables as Parquet + Glue Data Catalog tables (AWS Context reads Glue tables directly)."""
+    import tempfile
+    glue, s3 = lab.c("glue"), lab.c("s3")
+    bucket = lab.names["data_bucket"]
+    try:
+        glue.create_database(DatabaseInput={"Name": GLUE_DB, "Description":
+                             "Pulse (fictional SaaS company, AWS test): system of record for plans, features, add-ons, "
+                             "releases, customers and entitlement overrides."}, Tags=TAGS_DICT)
+        say(f"  created Glue database {GLUE_DB}")
+    except ClientError as e:
+        if code(e) != "AlreadyExistsException":
+            raise
+        db_arn = f"arn:aws:glue:{lab.region}:{lab.account}:database/{GLUE_DB}"
+        if glue.get_tags(ResourceArn=db_arn)["Tags"].get(TAG_KEY) != TAG_VALUE:
+            raise SystemExit(f"A Glue database named {GLUE_DB} exists but isn't tagged {TAG_KEY}={TAG_VALUE}: not touching it.")
+    con = local_db()
+    with tempfile.TemporaryDirectory() as tmp:
+        for t in PULSE_TABLES:
+            desc = con.execute("SELECT comment FROM duckdb_tables() WHERE schema_name = 'pulse' AND table_name = ?",
+                               [t]).fetchone()[0] or ""
+            cols = con.execute("SELECT column_name, data_type FROM duckdb_columns() WHERE schema_name = 'pulse' "
+                               "AND table_name = ? ORDER BY column_index", [t]).fetchall()
+            n_rows = con.execute(f"SELECT COUNT(*) FROM pulse.{t}").fetchone()[0]
+            local = Path(tmp) / f"{t}.parquet"
+            con.execute(f"COPY (SELECT * FROM pulse.{t}) TO '{local.as_posix()}' (FORMAT PARQUET)")
+            s3.upload_file(str(local), bucket, f"{GLUE_PREFIX}/{t}/{t}.parquet")
+            table_input = {
+                "Name": t, "Description": desc, "TableType": "EXTERNAL_TABLE",
+                "Parameters": {"classification": "parquet", "EXTERNAL": "TRUE"},
+                "StorageDescriptor": {
+                    "Columns": [{"Name": c, "Type": hive_type(dt)} for c, dt in cols],
+                    "Location": f"s3://{bucket}/{GLUE_PREFIX}/{t}/",
+                    "InputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    "OutputFormat": "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"}},
+            }
+            try:
+                glue.create_table(DatabaseName=GLUE_DB, TableInput=table_input)
+                verb = "created"
+            except ClientError as e:
+                if code(e) != "AlreadyExistsException":
+                    raise
+                glue.update_table(DatabaseName=GLUE_DB, TableInput=table_input)
+                verb = "updated"
+            say(f"  {verb} {GLUE_DB}.{t}: {n_rows} rows, {len(cols)} columns")
+    con.close()
+    state.update(glue_db=GLUE_DB, glue_prefix=f"s3://{bucket}/{GLUE_PREFIX}/")
+    say("  table descriptions copied from Aurora's COMMENT ON TABLE; column notes are not added (same as Aurora)")
+    say("  check them with: setup_aws.py verify-glue")
+
+
 def step_sm_endpoint(lab, state, args):
     if not confirm("Create a Secrets Manager interface endpoint? ~0.02 USD/hour (~14.60 USD/month) until deleted.", args.yes):
         raise SystemExit("Stopped.")
@@ -720,7 +788,7 @@ def step_website(lab, state, args):
 
 STEP_FUNCS = {"network": step_network, "aurora": step_aurora, "load-aurora": step_load_aurora, "s3": step_s3,
               "s3tables-integration": step_s3tables_integration, "s3tables": step_s3tables,
-              "glue-connection": step_glue_connection, "reader-access": step_reader_access, "website": step_website, "sm-endpoint": step_sm_endpoint}
+              "glue-connection": step_glue_connection, "reader-access": step_reader_access, "glue-tables": step_glue_tables, "website": step_website, "sm-endpoint": step_sm_endpoint}
 
 
 # ================================================================== plan, status, verify
@@ -804,9 +872,53 @@ def cmd_verify(lab, state):
     say(f"\n{'All checks passed.' if ok else 'Some checks differ; see above.'}")
 
 
+def cmd_verify_glue(lab, state):
+    """Row counts, then every trap and expected-answer query on Athena, compared with the local DuckDB copy."""
+    from pulse_lab.sqlrun import split_statements
+    con = local_db()
+    n = lab.names
+    usage_remote = f'"{lab.s3tables_catalog}"."{n["namespace"]}"."{n["usage_table"]}"'
+    ok = True
+
+    def norm(v):
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        s_ = str(v)
+        return s_[:-2] if s_.endswith(".0") and s_[:-2].lstrip("-").isdigit() else s_
+
+    say("Row counts, Glue tables (Athena) vs local:")
+    for t in PULSE_TABLES:
+        remote = int(athena(lab, f"SELECT COUNT(*) FROM {GLUE_DB}.{t}")[1][0][0])
+        local = con.execute(f"SELECT COUNT(*) FROM pulse.{t}").fetchone()[0]
+        ok &= remote == local
+        say(f"  {'OK' if remote == local else 'DIFF':4s} {t}: {remote} (local {local})")
+    files = sorted((ROOT / "sql" / "traps").glob("T*.sql")) + sorted((ROOT / "answers" / "sql").glob("*.sql"))
+    say("\nTrap and answer queries, Athena vs local:")
+    for f in files:
+        for i, (comments, sql) in enumerate(split_statements(f.read_text(encoding="utf-8")), 1):
+            remote_sql = sql.replace("pulse_usage.feature_usage_daily", usage_remote)
+            try:
+                _, rows = athena(lab, remote_sql)
+            except RuntimeError as e:
+                ok = False
+                say(f"  ERR  {f.name} #{i}: {str(e).splitlines()[0][:160]}")
+                continue
+            remote = sorted(tuple(norm(v) for v in r) for r in rows)
+            local = sorted(tuple(norm(v) for v in r) for r in con.execute(sql).fetchall())
+            same = remote == local
+            ok &= same
+            say(f"  {'OK' if same else 'DIFF':4s} {f.name} #{i} ({len(rows)} rows)")
+            if not same:
+                say(f"       remote first rows: {remote[:3]}\n       local first rows:  {local[:3]}")
+    con.close()
+    say(f"\n{'All checks passed.' if ok else 'Some checks differ; see above.'}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["plan", "status", "run", "verify"])
+    ap.add_argument("command", choices=["plan", "status", "run", "verify", "verify-glue"])
     ap.add_argument("step", nargs="?", choices=[s[0] for s in STEPS + OPTIONAL_STEPS] + ["all"])
     ap.add_argument("--yes", action="store_true", help="don't ask before steps that cost money or change account settings")
     ap.add_argument("--reload", action="store_true", help="drop and reload data that is already loaded")
@@ -824,6 +936,8 @@ def main():
         return cmd_status(lab, state)
     if args.command == "verify":
         return cmd_verify(lab, state)
+    if args.command == "verify-glue":
+        return cmd_verify_glue(lab, state)
     if not args.step:
         raise SystemExit("Name a step, or 'all'. See: setup_aws.py plan")
     steps = [s[0] for s in STEPS] if args.step == "all" else [args.step]

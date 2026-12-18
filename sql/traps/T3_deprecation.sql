@@ -1,6 +1,6 @@
 -- T3 Deprecation: Legacy Reports is deprecated with a sunset date next quarter (Q1 2027);
 -- ~60 customers still use it (usage in the last 30 days: 2026-11-16 to 2026-12-15).
--- Sources: Aurora (features, customers) + S3 Tables (pulse_usage.feature_usage_daily).
+-- Sources: Glue tables (database pulse: features, customers) + S3 Tables (pulse_usage.feature_usage_daily).
 
 -- 3a. Lifecycle record
 SELECT f.flag_key, f.display_name, f.lifecycle_status, f.status_since_version, f.sunset_date,

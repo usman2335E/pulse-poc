@@ -2,7 +2,7 @@
 
 > **Contains expected answers.** Keep it out of any folder an answering agent can read.
 
-Today = 15 December 2026. "DB" = Aurora (schema `pulse`) and S3 Tables (namespace `pulse_usage`). "Drive" = the approved documents in "Pulse Product (lab)". Numbers come from `sql/traps/RESULTS.md` and `answers/expected_answers.md`; regenerate with `python -m pulse_lab.build_all` if the generator changes.
+Today = 15 December 2026. "DB" = the Glue database `pulse` (Parquet on S3, queried with Athena; Aurora until 18 Dec 2026) and S3 Tables (namespace `pulse_usage`). "Drive" = the approved documents in "Pulse Product (lab)". Numbers come from `sql/traps/RESULTS.md` and `answers/expected_answers.md`; regenerate with `python -m pulse_lab.build_all` if the generator changes.
 
 Source precedence for the truth column: database (system of record) → approved Drive documents → website. Drafts are proposals only.
 

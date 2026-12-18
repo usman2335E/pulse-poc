@@ -1,6 +1,6 @@
 -- T5 "Active" customer: ~25 customers have status = 'active' but no usage in the last 30 days.
 -- Glossary: active = status 'active' AND at least one usage row in the last 30 days (2026-11-16 to 2026-12-15).
--- Sources: Aurora (customers) + S3 Tables (usage).
+-- Sources: Glue tables (database pulse: customers) + S3 Tables (usage).
 
 -- 5a. Status-only count vs glossary count
 WITH recent AS (

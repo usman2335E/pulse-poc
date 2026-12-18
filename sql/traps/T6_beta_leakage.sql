@@ -1,5 +1,5 @@
 -- T6 Beta leakage: 5 customers outside the beta program use auto_assign_v2 (Smart Routing / Project Falcon).
--- Sources: Aurora (customers) + S3 Tables (usage).
+-- Sources: Glue tables (database pulse: customers) + S3 Tables (usage).
 
 -- 6a. Non-beta customers with any auto_assign_v2 usage, with November 2026 ("last month") usage days
 SELECT c.customer_id, c.company_name, p.plan_key, c.beta_program, c.status,
